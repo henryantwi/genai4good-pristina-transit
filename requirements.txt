@@ -1,0 +1,16 @@
+# Python 3.11+; the generative model is served separately by Ollama (qwen3.5:2b-q4_K_M)
+pandas
+numpy
+rank-bm25
+openpyxl
+odfpy
+python-docx
+pypdf
+lxml
+shapely
+pyproj
+geopandas
+pyogrio
+laspy
+lazrs
+requests

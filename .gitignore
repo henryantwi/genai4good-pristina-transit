@@ -1,0 +1,14 @@
+# challenge data and generated files are not part of this repository
+sources/
+SourceMaterials.zip
+cache/
+outputs/
+Train.csv
+Test.csv
+SampleSubmission.md
+SourceManifest.csv
+AllowedDatasets.csv
+Submission*.md
+*.zip
+__pycache__/
+.venv/
