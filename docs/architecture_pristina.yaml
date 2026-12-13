@@ -1,0 +1,102 @@
+# Pristina Transit Review Assistant on GENIE.AI
+# Grid plan
+#   main row cy=320: users 96 | vue 304 | nginx 440 | kong 560 | BFF 680 | orchestrator 816-1016 | vLLM 1104-1280 | answer 1360-1576
+#   AI services row cy=468: TEI 848 | retriever 920-1056 | reranker 1080-1216 | tools 1240-1408 | evidence 1432-1592
+#   data row cy=720: sources (outside) | dataprep 264-584 | ArangoDB 760 | ops 1400-1592
+#   corridors: y=384 orchestrator->tools, y=408 orchestrator->retriever, y=584 ArangoDB->retriever, y=100 answer->users
+canvas: {width: 1680, height: 968}
+title: Pristina Transit Review Assistant — architecture on GENIE.AI
+subtitle: Planner question → gateway → orchestrator plans tools → transit tools + retrieval → evidence checks → cited answer. All on municipal servers, open models only.
+credits: "Logos: Simple Icons (CC0)"
+
+elements:
+  # ---------- boundaries
+  - {id: muni, type: group, x: 200, y: 120, w: 1440, h: 752, color: "#334155", fill: "#F8FAFC",
+     label: [{text: "Municipal servers · GENIE.AI deployment (Docker Compose → Kubernetes)", size: 14, weight: 700}]}
+  - {id: access, type: group, x: 232, y: 168, w: 520, h: 300, color: "#94A3B8", fill: "#FFFFFF",
+     label: [{text: Users and access, size: 13, weight: 700}]}
+  - {id: ai, type: group, x: 784, y: 168, w: 824, h: 400, color: "#94A3B8", fill: "#FFFFFF",
+     label: [{text: AI orchestration and models, size: 13, weight: 700}]}
+  - {id: data, type: group, x: 232, y: 600, w: 1376, h: 256, color: "#94A3B8", fill: "#FFFFFF",
+     label: [{text: Data pipelines and storage, size: 13, weight: 700}]}
+
+  # ---------- outside
+  - {id: users, type: box, x: 24, y: 288, w: 152, h: 64, color: "#64748B", fill: "#F1F5F9",
+     label: [Municipal planners, "Albanian · Serbian · English"]}
+  - {id: sources, type: box, x: 24, y: 628, w: 152, h: 184, color: "#64748B", fill: "#F1F5F9",
+     label: [City data sources, "GTFS routes + timetables", "traffic + ridership tables", "planning reports", "resident feedback", "stop / district GIS", "(read-only scheduled pulls)"]}
+
+  # ---------- access tier (main row cy=320, captions above: bottom faces carry edges)
+  - {id: vue, type: icon, icon: simpleicons:vuedotjs, cx: 304, cy: 320, size: 44, labelPos: above,
+     label: [Web chat, Vue SPA]}
+  - {id: nginx, type: icon, icon: simpleicons:nginx, cx: 432, cy: 320, size: 44, labelPos: above,
+     label: [NGINX, TLS]}
+  - {id: kong, type: icon, icon: simpleicons:kong, cx: 560, cy: 320, size: 44, labelPos: above,
+     label: [Kong, "routing · limits"]}
+  - {id: bff, type: icon, icon: simpleicons:nodedotjs, cx: 688, cy: 320, size: 44, labelPos: above,
+     label: [BFF, Node.js]}
+  - {id: kc, type: icon, icon: simpleicons:keycloak, cx: 560, cy: 416, size: 44, labelPos: right,
+     label: [Keycloak, "OIDC · roles"]}
+
+  # ---------- AI orchestration
+  - {id: translate, type: box, x: 816, y: 208, w: 200, h: 48, color: "#2563EB", fill: "#EFF6FF",
+     label: [Translation, "sq / sr ↔ en"]}
+  - {id: orch, type: box, x: 816, y: 288, w: 200, h: 64, color: "#D97706", fill: "#FFFBEB",
+     label: [ChatQnA orchestrator, "plans tools · runs them"]}
+  - {id: vllm, type: box, x: 1104, y: 288, w: 176, h: 64, color: "#2563EB", fill: "#EFF6FF",
+     label: [vLLM, "small open LLM · local GPU"]}
+  - {id: answer, type: box, x: 1360, y: 288, w: 216, h: 64, color: "#059669", fill: "#ECFDF5",
+     label: [Answer + citations, "figures linked to source rows"]}
+
+  - {id: tei, type: icon, icon: simpleicons:huggingface, cx: 848, cy: 468, size: 44,
+     label: [TEI, embeddings]}
+  - {id: retr, type: box, x: 912, y: 432, w: 128, h: 72, color: "#2563EB", fill: "#EFF6FF",
+     label: [Retriever, "vector + keyword"]}
+  - {id: rerank, type: box, x: 1080, y: 432, w: 128, h: 72, color: "#2563EB", fill: "#EFF6FF",
+     label: [Reranker, cross-encoder]}
+  - {id: tools, type: box, x: 1248, y: 432, w: 160, h: 72, color: "#059669", fill: "#ECFDF5",
+     label: [Transit Tools, "GTFS routing · headways", "coverage · ridership"]}
+  - {id: evid, type: box, x: 1448, y: 432, w: 152, h: 72, color: "#059669", fill: "#ECFDF5",
+     label: [Evidence Checks, "figures match results", "units · periods · bases"]}
+
+  # ---------- data
+  - {id: prep, type: box, x: 264, y: 656, w: 320, h: 128, color: "#D97706", fill: "#FFFBEB",
+     label: [Dataprep (customised), "documents: parse · chunk · embed", "GTFS validation + conversion", "traffic tables → typed tables", "feedback: PII removal + route/stop tags"]}
+  - {id: arango, type: icon, icon: simpleicons:arangodb, cx: 760, cy: 720, size: 48,
+     label: [ArangoDB, "vectors · graph · tables"]}
+  - {id: ops, type: box, x: 1400, y: 664, w: 192, h: 112, color: "#94A3B8", fill: "#F8FAFC", dashed: true,
+     label: [Operations (optional), admin dashboard, self-hosted monitoring, "health checks · backups"]}
+
+  - {id: key, type: text, x: 1000, y: 880, w: 640, h: 24, align: right,
+     label: [{text: "Box colour: blue = GENIE.AI native · amber = GENIE.AI customised · green = new for this project · grey = city / external", size: 11, weight: 400, color: "#475569"}]}
+
+edges:
+  # main request path
+  - {from: users, to: vue}
+  - {from: vue, to: nginx}
+  - {from: nginx, to: kong}
+  - {from: kong, to: bff}
+  - {from: bff, to: orch}
+  - {from: orch, to: vllm, label: "plan / write", labelAt: [1060, 308]}
+  - {from: vllm, to: answer, label: draft, labelAt: [1320, 308]}
+  - {from: answer, to: users, fromSide: top, toSide: top, via: [[1468, 100], [100, 100]], label: "cited answer", labelAt: [784, 88]}
+
+  # identity + language
+  - {from: kong, to: kc, kind: control, fromSide: bottom, toSide: top, label: sign-in, labelAt: [520, 368]}
+  - {from: translate, to: orch, kind: control, fromSide: bottom, toSide: top, label: language, labelAt: [952, 272]}
+
+  # tools and retrieval
+  - {from: orch, to: tools, fromSide: bottom, fromSlot: 0.75, toSide: top, via: [[966, 380], [1328, 380]], label: run tools, labelAt: [1180, 368]}
+  - {from: orch, to: retr, fromSide: bottom, fromSlot: 0.35, toSide: top, toSlot: 0.25, via: [[886, 400], [944, 400]]}
+  - {from: tei, to: retr}
+  - {from: retr, to: rerank}
+  - {from: tools, to: evid}
+  - {from: evid, to: answer, fromSide: top, toSide: bottom, toSlot: 0.759, label: verified, labelAt: [1564, 400]}
+
+  # data
+  - {from: sources, to: prep}
+  - {from: prep, to: arango}
+  - {from: arango, to: retr, fromSide: top, toSide: bottom, via: [[760, 584], [976, 584]]}
+  - {from: arango, to: tools, fromSide: right, toSide: bottom, via: [[1328, 720]], label: "tables · graph", labelAt: [1080, 708]}
+
+legend: {x: 40, y: 880, labels: {data: Request / data flow, control: "Identity · language"}}

@@ -26,7 +26,7 @@ Challenge limits respected: one generative model ≤ 3B parameters, ≤ 15 model
 | `qa/gtfs.py`, `qa/gtfsstation.py`, `qa/netex.py` | public-transport tools: earliest-journey routing with transfers, calendars, pathways, minimum transfer times |
 | `qa/*.py` (others) | domain tools for spreadsheets, registers, geodata, rasters, LiDAR headers, IFC and CityJSON building models |
 | `kaggle/` | notebook generator and notebooks used for reproducible GPU runs on Kaggle (T4) |
-| `docs/` | architecture diagram of the proposed Pristina assistant on the GENIE.AI framework |
+| `docs/` | architecture diagram of the proposed Pristina assistant on the GENIE.AI framework (PNG/SVG, editable `.drawio`, and the YAML spec it is built from) |
 
 ## Running it
 
@@ -45,3 +45,9 @@ Runs use temperature 0 and a fixed seed.
 ## Licence
 
 Apache License 2.0 — see `LICENSE`. Third-party datasets, packages and model weights keep their own licences.
+
+## Architecture
+
+![Architecture](docs/architecture_pristina.svg)
+
+Editable source: [`docs/architecture_pristina.drawio`](docs/architecture_pristina.drawio).
