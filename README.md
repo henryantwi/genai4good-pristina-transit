@@ -29,9 +29,12 @@ Challenge limits respected: one generative model ≤ 3B parameters, ≤ 15 model
 | `qa/vote.py` | optional sampled re-runs (`QA_TEMP`, `QA_SEED`) used to re-answer the weakest questions |
 | `qa/*.py` (others) | domain tools for spreadsheets, registers, geodata, rasters, LiDAR headers, IFC and CityJSON building models |
 | `kaggle/` | notebook generator and notebooks used for reproducible GPU runs on Kaggle (T4) |
+| `USER_GUIDE.md` | step-by-step setup, runs, re-runs, settings and troubleshooting |
 | `docs/` | architecture diagram of the proposed Pristina assistant on the GENIE.AI framework (PNG/SVG, editable `.drawio`, and the YAML spec it is built from) |
 
 ## Running it
+
+Full instructions — data layout, Kaggle GPU runs, re-running selected questions, every setting and troubleshooting — are in the **[User guide](USER_GUIDE.md)**. The short version:
 
 1. Install Python 3.11+ and `pip install -r requirements.txt`.
 2. Install Ollama and pull the model: `ollama pull qwen3.5:2b-q4_K_M`.
@@ -43,7 +46,16 @@ Challenge limits respected: one generative model ≤ 3B parameters, ≤ 15 model
    ```
    On Kaggle, generate the notebook with `python kaggle/make_run_notebook.py` and run it with a GPU.
 
-Runs use temperature 0 and a fixed seed by default. Setting `QA_TEMP` / `QA_SEED` (or `qa/run_config.json`) samples the writer instead; we used this only to re-answer our weakest questions and kept a new answer only when two independent blind judges both rated it better. `QA_PREDS` and `QA_SUBOUT` override the input and output paths of `submit`.
+Runs use temperature 0 and a fixed seed by default, so the same code and data give the same answers.
+
+## How the final submission was built
+
+1. A full greedy run of all 600 Test questions with `QA_MODE=plan` (Kaggle T4).
+2. Targeted re-runs of question families after new deterministic tools were added (`qa/rerun.py`).
+3. Sampled re-runs (`QA_TEMP` / `QA_SEED`, or `qa/run_config.json`) of the weakest questions only. A sampled answer replaced the greedy one only when two independent blind A/B reviews both rated it clearly better; most sampled answers were not kept.
+4. `python qa/pipeline.py submit` with the submit-time rules on (the default). `QA_PREDS` and `QA_SUBOUT` set the input and output paths, which makes it easy to build and compare candidate submissions.
+
+Every answer comes from the pipeline itself: no hand-written answers, no per-question code, and evidence claims are verbatim source or tool text.
 
 ## Licence
 
