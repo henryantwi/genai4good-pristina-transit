@@ -20,6 +20,7 @@ import re
 import unicodedata
 
 import dataengine
+import vote
 from pipeline import MODEL, NUM, SEED, answer_text, api, ask, format_evidence, retrieve, salvage_answer, tokens
 from readers import _fmt, _is_header, chunks_for, col_letter
 from tools import Tools, _clean, _csv, _geo, _sheets
@@ -29,6 +30,8 @@ THINK_WRITE = os.getenv("QA_THINK", "off") != "off"
 WRITE_V2 = os.getenv("QA_WRITE_V2", "on") != "off"
 SHEET_MAP_CHARS = 2600
 EXCERPT_CHARS = 2500
+REPAIR = os.getenv("QA_REPAIR", "on") != "off"  # re-plan once when some plan steps failed (review finding F1)
+FIELDDEFS = os.getenv("QA_FIELDDEFS", "off") != "off"  # REJECTED 13 Dec (judged 0 better / 6 worse / 1 tie); documentation definitions of fields the question names (qa/fielddefs.py)
 DATA_EXT = (".csv", ".xlsx", ".ods", ".geojson", ".gpkg", ".gml", ".json", ".sqlite", ".zip", ".txt")
 OPS = ["==", "!=", ">", ">=", "<", "<=", "contains", "startswith", "isnull", "notnull", "in", "not_in"]
 CALC_OPS = ["change", "pct_change", "percent_of", "ratio", "sum", "expr"]
@@ -1406,7 +1409,10 @@ def check_answer(ans: str, question: str, context: str, facts: list, results: li
     return ans2, log
 
 
-def write(question, context, facts, results, notes, excerpts, manifest):
+def write(question, context, facts, results, notes, excerpts, manifest, temperature=0, seed=None):
+    import vote as _vote
+    if temperature == 0 and _vote.SAMPLE_TEMP > 0:  # sampled re-run (qa/vote.py QA_TEMP / QA_SEED)
+        temperature, seed = _vote.SAMPLE_TEMP, (_vote.SAMPLE_SEED if seed is None else seed)
     ex, used = [], 0
     for c in excerpts:
         line = f"- {manifest[c['sid']]['Original_File']}, {c['loc']}: {c['text'][:600]}"
@@ -1438,7 +1444,8 @@ def write(question, context, facts, results, notes, excerpts, manifest):
         "messages": [{"role": "system", "content": WRITE_SYSTEM if TIMETABLE_Q.search(question) else
                       "\n".join(l for l in WRITE_SYSTEM.splitlines() if not l.startswith("- Timetables:"))},
                      {"role": "user", "content": user}],
-        "options": {"temperature": 0, "seed": SEED, "num_ctx": NUM_CTX, "num_predict": 2500 if THINK_WRITE else 450},
+        "options": {"temperature": temperature, "seed": SEED if seed is None else seed, "num_ctx": NUM_CTX,
+                    "num_predict": 2500 if THINK_WRITE else 450},
     })
     m = re.search(r"\{.*\}", r["message"].get("content", ""), re.S)
     ans = ""
@@ -2252,6 +2259,7 @@ def raster_domain(question: str, context: str, tools: Tools):
     import lidar
     import rasterstats
     tifs, polys, texts, lases = [], [], [], []
+    named_texts, text_sid = [], {}
     for s in tools.manifest:
         name, path = tools.manifest[s]["Original_File"], str(tools._path(s))
         low = name.lower()
@@ -2267,9 +2275,13 @@ def raster_domain(question: str, context: str, tools: Tools):
         elif low.endswith((".md", ".txt")):
             try:
                 texts.append(open(path, encoding="utf-8", errors="replace").read())
+                named_texts.append((name, texts[-1]))
+                text_sid[name] = s
             except OSError:
                 pass
-    point_q = bool(POINT_Q.search(question)) or (bool(lases) and not tifs)
+    # [v25] 'starting point', 'percentage points' are not point-cloud questions
+    point_q = bool(POINT_Q.search(re.sub(r"\b(?:starting|reference|vantage|focal|key|talking|decimal|percentage)\s+points?\b|"
+                                         r"\bpoint(?:s|ed|ing)?\s+out\b", " ", question, flags=re.I))) or (bool(lases) and not tifs)
     fs, out = [], []
     if tifs and (not point_q or re.search(r"raster|height difference|dsm|dtm|grid|pixel", question, re.I)):
         try:
@@ -2281,6 +2293,31 @@ def raster_domain(question: str, context: str, tools: Tools):
             "loc": ("raster cells selected by centre inside the supplied polygon" if polys else "raster grids compared cell by cell")
                    + " (computed from the GeoTIFF grid)", "claim": t[:200]}
            for i, (t, lab) in enumerate(fs)]
+    if out:
+        # [v25] the notes' own words for a product/term the question names (e.g. a companion product that is not supplied)
+        nf = rasterstats.notes_facts(question, named_texts)
+        at = 1 if (out[0]["text"].startswith("ANSWER") or re.search(r"how (?:many|much)|\bwhat (?:is|are|was|were) the\b|percent|"
+                                                                     r"\bshare\b|\barea\b|\bcount\b", question, re.I)) else 0
+        out[at:at] = [{"name": f"notes_{i}", "text": t, "sid": text_sid[n], "loc": "supplied source notes (quoted)", "claim": t[:200]}
+                      for i, (t, n) in enumerate(nf)]
+        # [v25] a figure per resident/person needs a population that no supplied file gives
+        if re.search(r"\bper[ -](?:resident|capita|person|head|inhabitant|household)s?\b", question, re.I):
+            pop = False
+            for s in tools.manifest:
+                nm_ = tools.manifest[s]["Original_File"]
+                if nm_.lower().endswith((".tif", ".tiff", ".las", ".laz")):
+                    continue
+                try:
+                    txt = open(str(tools._path(s)), encoding="utf-8", errors="replace").read()
+                except OSError:
+                    continue
+                if re.search(r"(?:popul|resident|inhabitant|household)\w*\W{0,5}[\"':= ]{0,5}[^\n]{0,30}?\d{3,}", txt, re.I):
+                    pop = True
+            if not pop:
+                t = ("NOT IN THE SOURCES: none of the supplied files gives a population, resident or household count, so a figure per "
+                     "resident/person cannot be computed from this case alone; only the map figure below (the numerator) is available")
+                out.insert(0, {"name": "raster_pop", "text": t, "sid": tifs[0][2], "loc": "all supplied files checked for a population figure",
+                               "claim": t[:200]})
     if lases and (point_q or out):
         for name, path, s in lases:
             try:
@@ -2314,6 +2351,62 @@ def raster_domain(question: str, context: str, tools: Tools):
             if parts:
                 out.insert(0, {"name": f"meta_{len(out)}", "text": f"METADATA {name}: " + "; ".join(parts), "sid": s,
                                "loc": "FGDC metadata XML date elements", "claim": "; ".join(parts)[:200]})
+        # [v25] plain metadata JSON (e.g. boundary metadata): its date/year fields, when the question names one of them
+        # ('a 2023 build date' -> buildDate), the year the data represent first
+        words = lambda k: [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", k)]
+        dateish = re.compile(r"year|date|time|period|updat|build|creat|publish|release", re.I)
+        for s in tools.manifest:
+            name, path = tools.manifest[s]["Original_File"], str(tools._path(s))
+            if not name.lower().endswith(".json"):
+                continue
+            try:
+                j = json.loads(open(path, encoding="utf-8", errors="replace").read())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(j, dict) or j.get("type") == "FeatureCollection":
+                continue
+            keys = [k for k, v in j.items() if dateish.search(k) and isinstance(v, (str, int, float)) and str(v).strip()]
+            ql = question.lower()
+            if not any(words(k) and all(re.search(r"\b" + re.escape(w[:5]), ql) for w in words(k)) for k in keys):
+                continue
+            keys.sort(key=lambda k: 0 if re.search(r"represent|reference|valid", k, re.I) else 1)
+            note = lambda k: (" (the year the data represent)" if re.search(r"represent|reference|valid", k, re.I) else
+                              " (a production/update date of the file, not the year the data represent)"
+                              if re.search(r"build|updat|creat|publish|release|download", k, re.I) else "")
+            t = f"METADATA {name}: " + "; ".join(f"{k} = {j[k]}{note(k)}" for k in keys)
+            out.insert(0, {"name": f"meta_{len(out)}", "text": t, "sid": s, "loc": "metadata JSON date/year fields", "claim": t[:200]})
+        # [v22] CKAN catalogue JSON (package_show): temporal_coverage-from/-to and the notes sentence naming the survey window
+        if re.search(r"date|when|month|year|acqui|flown|flight|collect|window|period", question, re.I):
+            for s in tools.manifest:
+                name, path = tools.manifest[s]["Original_File"], str(tools._path(s))
+                if not name.lower().endswith(".json"):
+                    continue
+                try:
+                    j = json.loads(open(path, encoding="utf-8", errors="replace").read())
+                except (OSError, ValueError):
+                    continue
+                stack = [j] if isinstance(j, dict) else [x for x in j if isinstance(x, dict)] if isinstance(j, list) else []
+                found = []
+                while stack:  # walk nested dicts (package_show wraps the record in "result")
+                    dd = stack.pop()
+                    if any(str(k).startswith("temporal_coverage") for k in dd):
+                        found.append(dd)
+                    stack += [v for v in dd.values() if isinstance(v, dict)] + [x for v in dd.values() if isinstance(v, list) for x in v if isinstance(x, dict)]
+                parts = []
+                for dd in found:
+                    val = lambda k: (dd.get(k)[0] if isinstance(dd.get(k), list) and dd.get(k) else dd.get(k)) or ""
+                    fr, to = val("temporal_coverage-from"), val("temporal_coverage-to")
+                    if fr or to:
+                        parts.append(f"temporal coverage (ACQUISITION WINDOW, catalogue temporal_coverage-from/to) {fr} to {to}")
+                    for sent in re.split(r"(?<=[.!?])\s+(?=[A-Z])", str(dd.get("notes") or "")):
+                        if re.search(r"\b(?:carried out|flown|captured|acquired|collected|surveyed)\b", sent, re.I) and re.search(r"\b(?:19|20)\d{2}\b", sent):
+                            parts.append(f"notes: '{sent.strip()}'")
+                            break
+                parts = list(dict.fromkeys(parts))
+                if parts:
+                    t = f"METADATA {name}: " + "; ".join(parts)
+                    out.insert(0, {"name": f"meta_{len(out)}", "text": t, "sid": s,
+                                   "loc": "CKAN catalogue metadata fields temporal_coverage-from/to and notes", "claim": t[:200]})
     return out
 
 
@@ -2331,6 +2424,7 @@ def answer(question: str, context: str, source_ids: list[str], manifest: dict) -
         return docreader.answer(question, context, source_ids, manifest)
     excerpts = retrieve(question, context, source_ids, manifest)
     has_data = any(manifest[s]["Original_File"].lower().endswith(DATA_EXT + (".tif", ".tiff", ".ifc", ".las", ".laz"))
+                   or re.match(r"netex.*\.xml$", manifest[s]["Original_File"].lower())  # SNCF NeTEx: netex_domain
                    for s in tools.manifest)
     has_table = any(manifest[s]["Original_File"].lower().endswith(DATA_EXT[:-1]) for s in tools.manifest)
     executed = None
@@ -2371,11 +2465,27 @@ def answer(question: str, context: str, source_ids: list[str], manifest: dict) -
                     continue
                 break
             try:
-                executed = run_plan(p, tools, context, question)
-                break
+                got = run_plan(p, tools, context, question)
             except Fail as e:
                 error = str(e)
                 trace[f"error{attempt + 1}"] = error
+                continue
+            failed = [n for n in got[2] if str(n).startswith("some steps failed")]
+            if executed is not None:  # repair attempt: keep the first run's facts, add what the repaired plan read
+                f0, r0, n0 = executed
+                seen = {(x.get("sid"), x.get("loc"), x.get("text")) for x in f0}
+                n0 = [n for n in n0 if not str(n).startswith("some steps failed")] if not failed else n0
+                executed = (f0 + [x for x in got[0] if (x.get("sid"), x.get("loc"), x.get("text")) not in seen],
+                            r0 + [x for x in got[1] if x not in r0], n0 + [n for n in got[2] if n not in n0])
+                trace["repair"] = "merged" if not failed else "merged (repair also had failed steps)"
+                break
+            executed = got
+            if failed and attempt == 0 and REPAIR:  # a part of the question would go unanswered: re-plan once
+                error = (failed[0] + ". Plan again: fix the failed steps (check the sheet/section/column names "
+                         "against FILES) and keep the steps that worked.")
+                trace["error1"] = error
+                continue
+            break
     if timetable_q and not any(str(f.get("loc", "")).startswith(("stops/trips", "stop_times.txt"))
                                and not re.search(r":\s*0 (?:earliest journeys|departures|trips)", f.get("text", ""))
                                for f in (executed or ([],))[0]):
@@ -2409,14 +2519,46 @@ def answer(question: str, context: str, source_ids: list[str], manifest: dict) -
         if quotes:
             trace["doc_quotes"] = [f"{q['loc']}: {q['text']}" for q in quotes]
     if executed is None:  # failed plans: retrieval pipeline, with the verified documentation quotes first
-        data, c2, g2 = ask(question, context, quotes + excerpts, manifest)
+        try:  # exact facts from a per-document tool (qa/paper_*.py, report_*.py) lead when one recognises the question
+            from docreader import tool_facts
+            quotes = tool_facts(question, context, source_ids, manifest, trace) + quotes
+        except Exception as e:
+            trace["tool_facts_error"] = f"{type(e).__name__}: {e}"
+        data, c2, g2 = vote.ask_vote(ask, question, context, quotes + excerpts, manifest, calls, gen, SEED, trace)
         ans = re.sub(r"^#+\s*", "", answer_text(data.get("answer", "")), flags=re.M) or "Not determinable from the supplied sources."
         return {"answer": ans, "evidence": format_evidence(data, quotes + excerpts, manifest, question), "calls": calls + c2,
                 "gen_tokens": gen + g2, "route": "text", "trace": trace}
     facts, results, notes = executed
+    if FIELDDEFS and has_data:  # the documentation's own definition of a field the question asks about (qa/fielddefs.py)
+        try:
+            import fielddefs
+            seen_t = {x.get("text") for x in facts}
+            fd = [x for x in fielddefs.facts(question, context, tools) if x["text"] not in seen_t]
+            if fd:
+                k = 0
+                while k < len(facts) and str(facts[k].get("text", "")).startswith("ANSWER"):
+                    k += 1
+                facts = facts[:k] + fd + facts[k:]
+                trace["fielddefs"] = [x["text"][:240] for x in fd]
+        except Exception as e:
+            trace["fielddefs_error"] = f"{type(e).__name__}: {e}"
     ans, g = write(question, context, facts, results, notes, quotes + excerpts, manifest)
     calls += 1
     gen += g
+    if ans and vote.VOTE > 1:  # self-consistency: extra samples, keep the medoid answer (qa/vote.py)
+        cands = [ans]
+        for s in range(1, vote.room(calls, gen, 1, g, vote.VOTE - 1) + 1):
+            a2, g2 = write(question, context, facts, results, notes, quotes + excerpts, manifest,
+                           temperature=vote.VOTE_TEMP, seed=SEED + s)
+            calls += 1
+            gen += g2
+            cands.append(a2)
+        if len(cands) > 1:
+            support = "\n".join([question, context] + [f["text"] for f in facts] + [r["text"] for r in results]
+                                + [str(n) for n in notes] + [c["text"] for c in quotes + excerpts])
+            i, info = vote.pick(cands, question, support)
+            ans = cands[i]
+            trace["vote"] = {**info, "n": len(cands), "answers": [x[:300] for x in cands]}
     if ans and REVISE:
         try:
             ans, g, how = revise(question, context, facts, results, notes, quotes + excerpts, manifest, ans)

@@ -106,6 +106,61 @@ def polish(answer: str) -> tuple[str, list[str]]:
     return result, log
 
 
+EXPLAIN = re.compile(
+    r"^(?:This|These|That|It|Which)\s+(?:means|implies|indicates|suggests|shows|represents|reflects|confirms|"
+    r"figure|value|result|calculation|number|count|is (?:because|due|calculated|derived|consistent|based))\b|"
+    r"^(?:Therefore|Thus|Hence|In summary|Overall|In conclusion|To summari[sz]e|Consequently|In other words)\b|"
+    r"\b(?:is|was|were|are) (?:calculated|computed|obtained|found) (?:as|by)\b|\brounds? (?:to|up|down)\b|"
+    r"\bwhich equals\b|^(?:The|This) (?:data|calculation|result)s? (?:shows?|confirms?|indicates?)\b", re.I)
+CAVEAT = re.compile(r"\b(?:not|no|cannot|can't|never|none|only|exclud\w*|includ\w*|however|but|although|unless|"
+                    r"instead|rather|caveat|note|whereas|while|except|beyond|outside|unknown|missing|null)\b", re.I)
+AUX_NEG = {"can": r"\b(?:cannot|can ?not|can't)\b", "could": r"\b(?:could not|couldn't|cannot)\b",
+           "should": r"\b(?:should not|shouldn't)\b", "is": r"\b(?:is not|isn't)\b", "are": r"\b(?:are not|aren't)\b",
+           "does": r"\b(?:does not|doesn't)\b", "do": r"\b(?:do not|don't)\b", "was": r"\b(?:was not|wasn't)\b",
+           "were": r"\b(?:were not|weren't)\b", "will": r"\b(?:will not|won't)\b", "would": r"\b(?:would not|wouldn't)\b",
+           "has": r"\b(?:has not|hasn't)\b", "have": r"\b(?:have not|haven't)\b", "did": r"\b(?:did not|didn't)\b",
+           "may": r"\b(?:may not|cannot)\b", "must": r"\b(?:must not|need not)\b"}
+
+
+def tighten(answer: str, question: str = "", drop: bool = False) -> tuple[str, list[str]]:
+    """Make an answer as tight as the 1-3 sentence references: keep the first sentence and every later sentence that
+    adds a figure or a caveat; drop restatements of figures already given and explanation sentences ("This means ...",
+    "is calculated as ...") that add no figure. A sentence is only ever dropped when all its figures were already
+    stated, so no figure is lost. A yes/no question whose auxiliary verb the answer negates ("Can we ...?" ->
+    "cannot") gets an explicit "No." in front."""
+    if not answer or not answer.strip():
+        return answer, []
+    log = []
+    sents = [s for s in SENT_RE.split(answer.strip()) if s.strip()]
+    # Sentence dropping is OFF by default: blind-judged on 129 audited answers (2026-12-13) it removed required
+    # qualitative answers (explain drops 9 better / 19 worse, restatement drops 3 / 9), while the explicit "No."
+    # prefix scored 17 better / 1 worse.
+    keep = [sents[0]] + ([] if drop else sents[1:])
+    for s in (sents[1:] if drop else []):
+        new_nums = _nums(SOURCE_REF.sub(" ", s)) - _nums(" ".join(keep))
+        if new_nums:
+            keep.append(s)
+            continue
+        if EXPLAIN.search(s) or (_nums(s) and not CAVEAT.search(s)):
+            log.append("dropped: " + s)
+            continue
+        keep.append(s)
+    out = " ".join(keep).strip()
+    first_q = re.split(r"(?<=[.?!])\s+", question.strip())
+    for qs in [q for q in first_q if q.endswith("?")][:1]:  # only when the first question asked is the yes/no one
+        m = re.match(r"(?:so\s+|and\s+|but\s+)?(\w+)\b", qs, re.I)
+        aux = m.group(1).lower() if m else ""
+        if aux in AUX_NEG and not re.search(r"\bor\b", qs, re.I) and \
+                not re.match(r"(?:so\s+|and\s+|but\s+)?(?:can|could|would|will)\s+you\b", qs, re.I):  # not either/or, not requests
+            first = SENT_RE.split(out)[0]
+            if not re.match(r"(?:yes|no)\b", out, re.I) and re.search(AUX_NEG[aux], first, re.I) \
+                    and not re.search(r"\b(?:but|however|although|while)\b", first, re.I):
+                out = "No. " + out
+                log.append("prefixed No.")
+            break
+    return out, log
+
+
 def main(src: str, dst: str, diff: str = ""):
     sys.path.insert(0, str(Path(__file__).parent))
     from pipeline import answer_text

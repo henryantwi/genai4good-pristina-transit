@@ -1175,7 +1175,10 @@ def apply_required(answer: str, parts: list[dict]) -> str:
     return answer
 
 
-def ask(question, context, excerpts, manifest):
+def ask(question, context, excerpts, manifest, temperature=0, seed=None):
+    import vote as _vote
+    if temperature == 0 and _vote.SAMPLE_TEMP > 0:  # sampled re-run (qa/vote.py QA_TEMP / QA_SEED)
+        temperature, seed = _vote.SAMPLE_TEMP, (_vote.SAMPLE_SEED if seed is None else seed)
     calls, gen = 0, 0
     qa_line = question_arith(question)
     # deterministic checks/calculators over the question and the excerpts, put last in the prompt (most attended)
@@ -1205,7 +1208,8 @@ def ask(question, context, excerpts, manifest):
             r = api("/api/chat", {
                 "model": MODEL, "stream": False, "think": False, "format": "json",
                 "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
-                "options": {"temperature": 0, "seed": SEED, "num_ctx": NUM_CTX, "num_predict": MAX_GEN},
+                "options": {"temperature": temperature, "seed": SEED if seed is None else seed, "num_ctx": NUM_CTX,
+                            "num_predict": MAX_GEN},
             })
         except urllib.error.HTTPError as e:
             if e.code == 400 and keep > 1:  # prompt too long: drop the weakest excerpts and retry
@@ -1342,6 +1346,8 @@ def run(split: str):
                 import planner
                 try:
                     rec = {"ID": row.ID, **planner.answer(row.Question, row.Context, json.loads(row.Source_IDs), manifest)}
+                    import yesno  # explicit "Yes."/"No." for yes/no questions (1 extra call when needed)
+                    rec = yesno.apply(rec, row.Question)
                     answer, calls, gen = rec["answer"], rec["calls"], rec["gen_tokens"]
                 except Exception as e:
                     print("planner failed:", type(e).__name__, e, flush=True)
@@ -1371,19 +1377,28 @@ def run(split: str):
 
 
 POLISH = os.getenv("QA_POLISH", "on") != "off"
+TIGHTEN = os.getenv("QA_TIGHTEN", "on") != "off"  # polish.tighten + answer_guard.foreign_units at submit time
+EVFIX = os.getenv("QA_EVFIX", "on") != "off"  # evidence_fix.fill at submit time
+WIDEN = os.getenv("QA_WIDEN", "on") != "off"  # evidence_fix.widen (data route) at submit time
+EVADD = os.getenv("QA_EVADD", "on") != "off"  # evidence_fix.augment (doc/text routes) at submit time
 
 
 def submit():
     from polish import polish
+    import submit_fixes
+    import submit_fixes2
     test = pd.read_csv(ROOT / "Test.csv", keep_default_na=False)
     preds = {}
-    p = OUT / "test_preds.jsonl"
+    p = Path(os.getenv("QA_PREDS") or OUT / "test_preds.jsonl")  # optional override (candidate builds)
     if p.exists():
         for l in p.read_text(encoding="utf-8").splitlines():
             if l.strip():
                 r = json.loads(l)
                 preds[r["ID"]] = r
     parts = ["# Submission\n"]
+    qtext = {r.ID: (r.Question, r.Context) for r in test.itertuples()}
+    sids = {r.ID: json.loads(r.Source_IDs) for r in test.itertuples()}
+    manifest = None
     missing = 0
     for qid in test.ID:
         r = preds.get(qid)
@@ -1394,10 +1409,45 @@ def submit():
         ans = answer_text(r["answer"])
         if ans and POLISH:  # drop pipeline meta-language ("the facts explicitly state", "(Source [2])"); see qa/polish.py
             ans = polish(ans)[0]
+        if ans and TIGHTEN and qid in qtext:  # reference-length answers: no restated figures, units the sources lack
+            from polish import tighten
+            from answer_guard import foreign_units, fix_arith
+            q, c = qtext[qid]
+            ans = fix_arith(ans)[0]  # a written 'a - b = c' with the wrong c
+            if r.get("route") == "data":
+                tr = r.get("trace") or {}
+                sup = "\n".join([q, c] + [str(x) for k in ("facts", "results", "notes") for x in (tr.get(k) or [])]
+                                + [str(e) for e in r.get("evidence") or []])
+                ans = foreign_units(ans, sup)[0]
+            ans = tighten(ans, q)[0]
+        ev_ans = ans
+        if ans and submit_fixes.any_on() and qid in qtext:  # deterministic answer fixes D, C, E, B, F (qa/submit_fixes.py)
+            info = {}
+            ans = submit_fixes.apply_answer(ans, *qtext[qid], r, info)[0]
+            ev_ans = info["ev_answer"]
+        if EVFIX and ans and r.get("evidence"):  # placeholder claims -> the cited source's own sentence (qa/evidence_fix.py)
+            from evidence_fix import fill
+            if manifest is None:
+                manifest = pd.read_csv(ROOT / "SourceManifest.csv", keep_default_na=False).set_index("Source_ID").to_dict("index")
+            ev = fill(ev, ev_ans, sids.get(qid, []), manifest, qtext.get(qid, ("", ""))[0])
+            if WIDEN and r.get("route") == "data":  # fact claims cut at 200 chars before the answer's figure
+                from evidence_fix import widen
+                ev = widen(ev, ev_ans, (r.get("trace") or {}).get("facts") or [])
+            if EVADD and r.get("route") in ("doc", "text"):  # answer figures no claim carries -> verbatim source line
+                from evidence_fix import augment
+                ev = augment(ev, ev_ans, sids.get(qid, []), manifest)
+        if submit_fixes.any_on() and qid in qtext:  # evidence fixes A and E4 on the final evidence lines
+            if manifest is None:
+                manifest = pd.read_csv(ROOT / "SourceManifest.csv", keep_default_na=False).set_index("Source_ID").to_dict("index")
+            ev = submit_fixes.apply_evidence(ev, ans, *qtext[qid], sids.get(qid, []), manifest, r)[0]
+        if submit_fixes2.ON and ans and qid in qtext:  # mined rule set 2 (qa/submit_fixes2.py, qa/fixes25/)
+            if manifest is None:
+                manifest = pd.read_csv(ROOT / "SourceManifest.csv", keep_default_na=False).set_index("Source_ID").to_dict("index")
+            ans, ev = submit_fixes2.apply(ans, ev, *qtext[qid], r, manifest)
         parts.append(f"\n## {qid}\n\n{ans or 'Not answered.'}\n\n### Evidence\n" + "\n".join("- " + e for e in ev) + "\n")
     text = "".join(parts)
     assert re.findall(r"^## (.+)$", text, re.M) == test.ID.tolist(), "ID order/count mismatch"
-    (ROOT / "Submission.md").write_text(text, encoding="utf-8", newline="\n")  # LF on Windows too
+    Path(os.getenv("QA_SUBOUT") or ROOT / "Submission.md").write_text(text, encoding="utf-8", newline="\n")  # LF on Windows too
     print(f"Wrote Submission.md with {len(test)} answers ({missing} unanswered placeholders).")
 
 
