@@ -186,13 +186,98 @@ EDITION_YEAR = re.compile(r"\b((?:19|20)\d{2})\s+(?:[\w-]+\s+){0,2}?(?:classific
                           r"((?:19|20)\d{2})\b", re.I)
 
 
+# [v25] question wording that asks for more than the class figures
+LABEL_Q = re.compile(r"(?<!map-)(?<!map )\blabel\b|\bcall (?:it|this|them|that)\b|\bcaption|defensib|\bwording\b|\bcanopy\b|"
+                     r"\bsurvey\b|\broofs?\b|\broads?\b|\blength\b|\bmeasures?\b", re.I)
+LABEL_ASK = re.compile(r"(?<!map-)(?<!map )\blabel\b|\bcall (?:it|this|them|that)\b|\bcaption|defensib|\bwording\b", re.I)
+ALIGN_Q = re.compile(r"resampl|cell[- ]by[- ]cell|pixel[- ]by[- ]pixel|\bbe aligned\b|\balign(?:ment)?\b|co-?regist|same grid", re.I)
+RECT_Q = re.compile(r"rectangle|every cell|all (?:the )?cells|(?:whole|entire|full) (?:window|crop|file|raster|tile|image|extent)|"
+                    r"count every|already cropped", re.I)
+MOVE_Q = re.compile(r"\bmov(?:e|ed|es|ing)\b|transition|convert|\bbec[oa]me\b|turn(?:ed|s)? into|switch|replaced|"
+                    r"\bfrom\b.+\bto\b|->|→", re.I)
+CLAIM_Q = re.compile(r"\bfair\b|\bactual(?:ly)?\b|\breal(?:ly)?\b|genuine|\btruly\b|\bclaim|convinc|\bproves?\b|\bproof\b|"
+                     r"map[- ]label|label level|algorithm|\bmethod|on the ground|\bmeasured\b|honest", re.I)
+DATE_Q = re.compile(r"\bcreat|\bproduc(?:ed|tion)\b|\bdate\b|\bdated\b|timestamp", re.I)
+PCT_Q = re.compile(r"percent", re.I)
+
+
+def _ctx_dec(context, default=(3, 2)):
+    """(area decimals, share decimals) the Context asks for ('Round areas to 0.1 km² and shares to 0.01 percentage points')."""
+    dec = lambda s: len(s.split(".")[1]) if "." in s else 0
+    a = re.search(r"\bareas?\s+to\s+(?:the\s+nearest\s+)?(\d+(?:\.\d+)?)\s*(?:km|square k)", context, re.I)
+    s = re.search(r"\b(?:shares?|percentages?|percents?)\s+to\s+(?:the\s+nearest\s+)?(\d+(?:\.\d+)?)\s*(?:percentage|%|pp|per)",
+                  context, re.I)
+    return (dec(a.group(1)) if a else default[0]), (dec(s.group(1)) if s else default[1])
+
+
+def _sentences(texts):
+    for t in texts:
+        for s in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", re.sub(r"\s+", " ", t)):
+            yield s.strip()
+
+
+def _class_def(name, texts):
+    """The notes' sentence defining a class ('Tree cover includes areas dominated by trees ...')."""
+    for s in _sentences(texts):
+        if re.match(re.escape(name) + r"\b", s) and re.search(r"\b(?:includes?|describes?|has|means|covers|consists?)\b", s):
+            return s
+    return ""
+
+
+def _product(year, texts):
+    """Product/edition name the notes give for a map year ('ESA WorldCover 10 m 2021 v200'), longest form."""
+    best = ""
+    for s in _sentences(texts):
+        for m in re.finditer(r"((?:[A-Z][\w-]*\s){1,3}(?:\d+\s?m\s)?" + re.escape(year) + r"\s(v\d{3}))\b", s):
+            if len(m.group(1)) > len(best):
+                best = m.group(1)
+    return best
+
+
+def _edition(label, g, texts):
+    """'2021 v200, algorithm V2.0.0' from the file year, the notes and the native tags."""
+    y = _year(label, g)
+    meta = _meta(g)
+    ver = meta.get("algorithm_version") or meta.get("product_version") or ""
+    tag = ""
+    for s in _sentences(texts):
+        m = re.search(re.escape(y) + r"\s*\(?(v\d{3})\)?", s) if y else None
+        if m:
+            tag = m.group(1)
+            break
+    return " ".join(x for x in (y, tag) if x) + (f", algorithm {ver}" if ver else ""), ver
+
+
+def _rect_area(g: GeoTiff):
+    return float(row_cell_areas(g, 0, g.height).sum() * g.width)
+
+
 def categorical_facts(rasters, polys, question, notes_texts, context=""):
     """rasters: [(label, GeoTiff)] uint8 class maps; polys: [(name, id, geom, epsg)]."""
     leg = legend(notes_texts)
     q = question.lower()
-    asked = [c for c, n in leg.items() if re.search(r"\b" + re.escape(n.lower().split("/")[0].split(" ")[0]), q)]
+    pat = lambda c: r"\b" + re.escape(leg[c].lower().split("/")[0].split(" ")[0])
+    asked = [c for c, n in leg.items() if re.search(pat(c), q)]
+    # [v25] the classes the question asks about: those of the first question sentence naming a class; a class named only
+    # elsewhere is a reference ('Built-up? Keep water in the total so it matches the tree-cover calculation')
+    sents = [s for s in re.split(r"(?<=[.?!])\s+", q) if s]
+    hits = lambda s: [c for c in asked if re.search(pat(c), s)]
+    primary = next((hits(s) for s in sents if s.rstrip().endswith("?") and hits(s)), None) or next((hits(s) for s in sents if hits(s)), [])
+    if primary and len(primary) < len(asked):
+        asked = primary + [c for c in asked if c not in primary]
     nm = lambda c: f"{leg.get(c, 'class')} ({c})"
+    ad, sd = _ctx_dec(context)
+    top = []  # [v25] facts that answer the question directly: placed first, in this order
     change_q = bool(CHANGE_Q.search(question))
+    # [v22] 'differ' also matches 'different': when the Context binds exactly one edition year and the question names no
+    # second year or edition/comparison word, it is a single-edition question, not a change question
+    ctx_years = {y for m in EDITION_YEAR.finditer(context) for y in m.groups() if y}
+    if change_q and len(ctx_years) == 1 and not re.search(r"\b(?:19|20)\d{2}\b.*\b(?:19|20)\d{2}\b|edition|v100|v200|older|newer|previous|earlier|\byears\b|(?<!same )\byear\b", question, re.I):
+        change_q = False
+    # [v25] two years that are not both map editions ('a 2023 build date ... 2023 district boundaries') compare nothing
+    if change_q and not CHANGE_Q.search(re.sub(r"\b(?:19|20)\d{2}\b", " ", question)):
+        if len(set(re.findall(r"\b(?:19|20)\d{2}\b", question)) & {_year(lab, g) for lab, g in rasters}) < 2:
+            change_q = False
     # the boundary: named in the question, else named in the context, else every supplied polygon
     named_polys = [p for p in polys if _named(p[0], q)] or [p for p in polys if _named(p[0], context)]
     # the edition: a year the question/context ties to the classification picks that raster (unless the question compares editions)
@@ -205,6 +290,8 @@ def categorical_facts(rasters, polys, question, notes_texts, context=""):
             rasters = pick
     facts = []
     sel = {}  # (label, poly name) -> (r0, c0, mask, values, rowarea)
+    label_facts = []  # (pname, year, text) class definition / label facts
+    water_codes = [c for c, n in leg.items() if re.search(r"\bwater\b", n, re.I)] or [80]
     for label, g in rasters:
         meta = _meta(g)
         keep = {k: v for k, v in meta.items() if re.search(r"time|date|version|period|year|reference", k, re.I)}
@@ -241,6 +328,19 @@ def categorical_facts(rasters, polys, question, notes_texts, context=""):
             facts.append((f"{label} within {pname} (cell centres inside the boundary, nodata excluded): {n_valid:,} valid cells, "
                           f"valid area {_f(a_valid / 1e6, 3)} km2 (geodesic); the whole rectangle has {g.width * g.height:,} cells, "
                           + (f"{int(mask.sum()) - n_valid:,} selected cells are nodata (excluded)" if int(mask.sum()) > n_valid else "every selected cell holds data"), label))
+            if RECT_Q.search(question):  # [v25] the crop rectangle is not the municipal total
+                nod = g.nodata if g.nodata is not None else -1
+                n_all, n_nod = g.width * g.height, int((arr == nod).sum())
+                ra = _rect_area(g)
+                wat_in = sum(per.get(c, (0, 0.0))[0] for c in water_codes)
+                wat_out = int(np.isin(arr, water_codes).sum()) - wat_in
+                top.append((f"ANSWER: RECTANGLE vs BOUNDARY in {label}: the whole rectangle has {n_all:,} cells = {_hu(ra / 1e6, ad)} km2 "
+                            f"geodesic ({'none of them nodata' if not n_nod else format(n_nod, ',') + ' of them nodata'}) and reaches beyond "
+                            f"the {pname} boundary ({n_all - int(mask.sum()):,} cells have their centres outside it"
+                            + (f", {wat_out:,} of those mapped as water" if wat_out > 0 else "") + "); "
+                            f"the {pname} total uses only the {n_valid:,} valid cells with centres inside the boundary = {_hu(a_valid / 1e6, ad)} km2 "
+                            f"({_pc(n_valid, n_all)}% of the rectangle's cells); counting every rectangle cell would overstate it by "
+                            f"{n_all - n_valid:,} cells = {_hu((ra - a_valid) / 1e6, ad)} km2", label))
             nominal = re.search(r"\b100\s*(?:m²|m2|square met)", question, re.I)
             for c in asked:
                 n, a = per.get(c, (0, 0.0))
@@ -254,9 +354,32 @@ def categorical_facts(rasters, polys, question, notes_texts, context=""):
                                    f"overstates the area by {nom - a / 1e6:,.2f} km2 = {(nom * 1e6 - a) / a * 100:.1f}%"),
                                   label, close))
                 facts.append((f"{nm(c)} in {label} within {pname} {'= NOT PRESENT: 0 cells' if n == 0 else ': YES, PRESENT = ' + format(n, ',') + ' cells (not zero)'} = {_f(a / 1e6, 3)} km2 geodesic (= {_hu(a / 1e6)} km2 to two decimals; {a:,.0f} m2)"
-                              f" = {a / a_valid * 100:.2f}% of valid area incl. water"
+                              f" = {a / a_valid * 100:.2f}% of " + (f"the {_f(a_valid / 1e6, 3)} km2 " if PCT_Q.search(question) and not change_q else "") + "valid area incl. water"
                               + (f" ({a / (a_valid - water[1]) * 100:.2f}% excl. water class 80)" if c != 80 and water[1] else "")
                               + f"; a nominal 100 m2 per cell would give {n * 100 / 1e6:,.3f} km2", label))
+                # [v25] share with and without mapped water in the denominator, when the question asks for both
+                wa = sum(per.get(w, (0, 0.0))[1] for w in water_codes)
+                if (c not in water_codes and re.search(r"\bwater\b", q)
+                        and re.search(r"exclud|without|\bboth\b|two versions|versus|\bvs\b|differen|compar", q)):
+                    p1, p2 = a / a_valid * 100, a / (a_valid - wa) * 100 if a_valid > wa else 0.0
+                    top.append((f"ANSWER: {nm(c)} share in {label} within {pname}: INCLUDING mapped water in the total = {_hu(a / 1e6, ad)} km2 / "
+                                f"{_hu(a_valid / 1e6, ad)} km2 = {_hu(p1, sd)}%; EXCLUDING water ({', '.join(nm(w) for w in water_codes)} = "
+                                f"{_hu(wa / 1e6, ad)} km2) = {_hu(a / 1e6, ad)} km2 / {_hu((a_valid - wa) / 1e6, ad)} km2 = {_hu(p2, sd)}%; "
+                                f"difference {_hu(p2 - p1, sd)} percentage points, so the two versions "
+                                + ("ARE different (only the denominator changes)" if _hu(p1, sd) != _hu(p2, sd) else "are the same at this precision"),
+                                label))
+                if LABEL_Q.search(question):  # [v25] what the class figure is (and is not), with the notes' definition
+                    yr = _year(label, g)
+                    prod = _product(yr, notes_texts) or label
+                    defn = _class_def(leg.get(c, ""), notes_texts)
+                    cname = leg.get(c, "class")
+                    label_facts.append((pname, yr, label, f"{cname} ({c}) in {label} within {pname} = {_hu(a / 1e6, ad)} km2 = {a / a_valid * 100:.2f}% "
+                                        f"of valid area incl. water ({n:,} cells): a MAPPED LAND-COVER CLASS AREA, i.e. the area of "
+                                        f"{g.res[0]:.10g}-degree map cells classified as '{cname}' (code {c}) in {prod}, not a field survey, "
+                                        f"a direct measurement of the features or a count of objects"
+                                        + (f"; class definition in the notes: '{defn}'" if defn else "")
+                                        + (f"; a defensible label: 'Mapped {cname} (land-cover class), {prod}, within the {pname} boundary'"
+                                           if LABEL_ASK.search(question) else "")))
             facts.append((f"ALL CLASSES in {label} within {pname} (cells; km2 geodesic; % of valid area incl. water): "
                           + "; ".join(f"{nm(c)} {per[c][0]:,}; {_f(per[c][1] / 1e6, 3)}; {per[c][1] / a_valid * 100:.2f}%" for c in classes)
                           + (f"; classes with no cells: {', '.join(nm(c) for c in leg if c not in per)}" if leg else ""), label))
@@ -265,22 +388,64 @@ def categorical_facts(rasters, polys, question, notes_texts, context=""):
                 crop = [c for c in per if re.search(r"crop", leg.get(c, ""), re.I)]
                 av = sum(per[c][1] for c in veg)
                 ac = sum(per[c][1] for c in crop)
-                facts.append((f"GREEN (vegetated classes {', '.join(nm(c) for c in veg)}) in {label} within {pname} = {_f(av / 1e6, 3)} km2 = "
-                              f"{av / a_valid * 100:.2f}% of valid area, WITHOUT farmland; Cropland/farms ({', '.join(nm(c) for c in crop) or 'none'}) "
-                              f"= {_f(ac / 1e6, 3)} km2 = {ac / a_valid * 100:.2f}%; green INCLUDING cropland = {_f((av + ac) / 1e6, 3)} km2 = "
-                              f"{(av + ac) / a_valid * 100:.2f}%", label))
-            if len(asked) >= 2:
-                n = sum(per.get(c, (0, 0))[0] for c in asked)
-                a = sum(per.get(c, (0, 0.0))[1] for c in asked)
-                facts.append((f"CLASSES NAMED IN THE QUESTION together ({', '.join(nm(c) for c in asked)}) in {label} within {pname} = "
+                if re.search(r"\bgreen\b", q) and not any(re.search(r"\bgreen", n, re.I) for n in leg.values()):
+                    # [v25] 'green' is a user's term, not a map class: say so and which definition gives which figure
+                    absent = [c for c in leg if c not in per and re.search(r"tree|shrub|grass|wetland|mangrove|moss", leg[c], re.I)]
+                    facts.append((f"GREEN is not a class of the map legend, so it must be defined: vegetated classes only ("
+                                  f"{', '.join(nm(c) for c in veg)}" + (f"; {', '.join(nm(c) for c in absent)} have no cells here" if absent else "")
+                                  + f") in {label} within {pname} = {_hu(av / 1e6, ad)} km2 = {_hu(av / a_valid * 100, sd)}% of valid area, WITHOUT "
+                                  f"farmland; adding Cropland ({', '.join(nm(c) for c in crop) or 'none'}, {_hu(ac / 1e6, ad)} km2) gives "
+                                  f"{_hu((av + ac) / 1e6, ad)} km2 = {_hu((av + ac) / a_valid * 100, sd)}% INCLUDING farms", label))
+                else:
+                    facts.append((f"GREEN (vegetated classes {', '.join(nm(c) for c in veg)}) in {label} within {pname} = {_f(av / 1e6, 3)} km2 = "
+                                  f"{av / a_valid * 100:.2f}% of valid area, WITHOUT farmland; Cropland/farms ({', '.join(nm(c) for c in crop) or 'none'}) "
+                                  f"= {_f(ac / 1e6, 3)} km2 = {ac / a_valid * 100:.2f}%; green INCLUDING cropland = {_f((av + ac) / 1e6, 3)} km2 = "
+                                  f"{(av + ac) / a_valid * 100:.2f}%", label))
+            grp = primary or asked  # [v25] only the classes the question asks about, not ones named for reference
+            if len(grp) >= 2:
+                n = sum(per.get(c, (0, 0))[0] for c in grp)
+                a = sum(per.get(c, (0, 0.0))[1] for c in grp)
+                facts.append((f"CLASSES NAMED IN THE QUESTION together ({', '.join(nm(c) for c in grp)}) in {label} within {pname} = "
                               f"{n:,} cells = {_f(a / 1e6, 3)} km2 = {a / a_valid * 100:.2f}% of valid area", label))
     # two editions on the same grid and boundary: label changes
     labs = [lab for lab, _ in rasters]
     for (la, ga), (lb, gb) in (combinations(rasters, 2) if change_q else ()):
-        if (ga.width, ga.height, ga.origin, ga.res) != (gb.width, gb.height, gb.origin, gb.res):
-            continue
         if _year(la, ga) > _year(lb, gb):
             (la, ga), (lb, gb) = (lb, gb), (la, ga)
+        # [v25] editions made with different algorithms: a label difference is a map-edition difference
+        (ed_a, va), (ed_b, vb) = _edition(la, ga, notes_texts), _edition(lb, gb, notes_texts)
+        caveat = (f"the two editions were made with different classification algorithms ({la}: {ed_a}; {lb}: {ed_b}), so a label "
+                  f"difference between them can reflect the landscape or the method: it is a difference between map editions (map labels), "
+                  f"not a measured change on the ground" if va and vb and va != vb else
+                  "it is a difference between the map labels of two editions, not a measured change on the ground")
+        same = (ga.width, ga.height, ga.origin, ga.res, ga.epsg) == (gb.width, gb.height, gb.origin, gb.res, gb.epsg)
+        shared = any((la, p[0]) in sel and (lb, p[0]) in sel for p in polys)  # maps of the same boundary
+        if ALIGN_Q.search(question) and shared:
+            if same:
+                (ox, oy), (rx, ry) = ga.origin, ga.res
+                where = ""
+                if ga.geographic:
+                    import math
+                    m = re.search(r"tiles? spans?\s+(\w+)\s+degrees?", " ".join(notes_texts), re.I)
+                    words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "ten": 10}
+                    step = (int(m.group(1)) if m.group(1).isdigit() else words.get(m.group(1).lower(), 3)) if m else 3
+                    tl, tt = math.floor(ox / step + 1e-9) * step, math.ceil(oy / step - 1e-9) * step
+                    sw = tt - step
+                    tname = f"{'S' if sw < 0 else 'N'}{abs(sw):02d}{'E' if tl >= 0 else 'W'}{abs(tl):03d}"
+                    where = (f"; both windows start at column {round((ox - tl) / rx):,}, row {round((tt - oy) / ry):,} of the "
+                             f"{step}x{step}-degree source tile {tname}")
+                top.append((f"ANSWER: GRID ALIGNMENT {la} vs {lb}: identical grids, so NO resampling is needed and cells compare one-to-one: "
+                            f"both {ga.width} x {ga.height} cells of {rx:.10g} " + ("degrees" if ga.geographic else "units")
+                            + (f" (1/{round(1 / rx):,} degree)" if ga.geographic and abs(round(1 / rx) * rx - 1) < 1e-6 else "")
+                            + f", EPSG {ga.epsg}, same origin ({ox:.6f}, {oy:.6f}){where}; the algorithm change does not prevent alignment, "
+                            f"but {caveat}", la))
+            else:
+                top.append((f"ANSWER: GRID ALIGNMENT {la} vs {lb}: the grids are NOT identical ({ga.width} x {ga.height} cells of {ga.res[0]:.10g} "
+                            f"at origin {ga.origin[0]:.6f}, {ga.origin[1]:.6f} vs {gb.width} x {gb.height} cells of {gb.res[0]:.10g} at origin "
+                            f"{gb.origin[0]:.6f}, {gb.origin[1]:.6f}), so one map must be resampled before a cell-by-cell comparison", la))
+        if not same:
+            continue
+        cav_s = f"; EDITIONS: {caveat}" if CLAIM_Q.search(question) else ""
         for pname, *_ in polys:
             if (la, pname) not in sel or (lb, pname) not in sel:
                 continue
@@ -291,7 +456,14 @@ def categorical_facts(rasters, polys, question, notes_texts, context=""):
             diff = joint & (sa != sb)
             facts.insert(0, (f"CHANGE {la} -> {lb} within {pname} (same grid, no resampling needed): jointly valid cells {nj:,}; "
                              f"cells with a different label {int(diff.sum()):,} = {_pc(diff.sum(), nj)}% of jointly valid cells "
-                             f"(area {_f(float(diff.sum(axis=1) @ rowarea) / 1e6, 3)} km2)", la))
+                             f"(area {_f(float(diff.sum(axis=1) @ rowarea) / 1e6, 3)} km2)" + (cav_s if not asked else ""), la))
+            if MOVE_Q.search(question) and len(primary) >= 2:  # [v25] the transition the question names, in its direction
+                c1, d1 = sorted(primary, key=lambda c: re.search(pat(c), q).start())[:2]
+                t = joint & (sa == c1) & (sb == d1)
+                at = float(t.sum(axis=1) @ rowarea)
+                top.append((f"ANSWER: {int(t.sum()):,} cells move from {nm(c1)} to {nm(d1)} within {pname} = {_hu(at / 1e6, ad)} km2 geodesic "
+                            f"({_f(at / 1e6, 4)} km2): cells labelled {leg.get(c1)} in {la} and {leg.get(d1)} in {lb}; this is a transition of "
+                            f"map labels: {caveat}", la))
             for c in asked:
                 gain, loss = joint & (sa != c) & (sb == c), joint & (sa == c) & (sb != c)
                 na_, nb_ = int((va_ & (sa == c)).sum()), int((vb_ & (sb == c)).sum())
@@ -304,7 +476,7 @@ def categorical_facts(rasters, polys, question, notes_texts, context=""):
                 if aa:
                     facts.insert(0, (f"{nm(c)} AREA {la} -> {lb} within {pname}: {_f(aa / 1e6, 3)} km2 -> {_f(ab / 1e6, 3)} km2 (geodesic); "
                                      f"{lb} minus {la} = {ab / 1e6 - aa / 1e6:+,.3f} km2 = {(ab - aa) / aa * 100:+.2f}% of the older {la} figure "
-                                     f"({lb} is {ab / aa:.4f} times {la}); cells {na_:,} -> {nb_:,} ({(nb_ - na_) / na_ * 100 if na_ else 0:+.2f}%)", la))
+                                     f"({lb} is {ab / aa:.4f} times {la}); cells {na_:,} -> {nb_:,} ({(nb_ - na_) / na_ * 100 if na_ else 0:+.2f}%)" + cav_s, la))
                 for d in asked:
                     if d != c:
                         t = joint & (sa == c) & (sb == d)
@@ -314,6 +486,9 @@ def categorical_facts(rasters, polys, question, notes_texts, context=""):
     # one edition within one boundary: the combined figure for the classes the question names is the direct answer
     if len(sel) == 1 and not change_q:
         facts = [("ANSWER: " + x[0],) + tuple(x[1:]) if x[0].startswith("CLASSES NAMED IN THE QUESTION together") else x for x in facts]
+        # [v25] one class asked, other classes named only for reference: that class's figure is the direct answer
+        if len(primary) == 1 and len(asked) > 1:
+            facts = [("ANSWER: " + x[0],) + tuple(x[1:]) if x[0].startswith(nm(primary[0]) + " in ") else x for x in facts]
     lead = tuple(leg.get(c, "?") + " (" for c in asked) + ("CHANGE", "CLASSES NAMED", "GREEN")
     facts.sort(key=lambda x: (-1, 0) if x[0].startswith("ANSWER") else (0, x[2]) if len(x) > 2 else (1, 0)
                if x[0].startswith(lead) or " -> " in x[0][:60] else (2, 0))
@@ -322,8 +497,55 @@ def categorical_facts(rasters, polys, question, notes_texts, context=""):
         if not re.search(r"larger|smaller|increase|decrease|change|differ|gain|loss|grow|shr[iu]nk|compare|between|from .* to", q):
             facts = [x for x in facts if not (" -> " in x[0][:120] and len(x) < 3)]
     facts = [x[:2] for x in facts]
+    # [v25] class label/definition facts: the newest edition per boundary
+    newest = {}
+    for pname, yr, lab, t in label_facts:
+        newest[pname] = max(newest.get(pname, ""), yr)
+    lab_top = [(t, lab) for pname, yr, lab, t in label_facts if yr == newest[pname]]
+    lab_top = [(("ANSWER: " if i == 0 and not top else "") + t, lab) for i, (t, lab) in enumerate(lab_top)]
+    # [v25] dates: the reference period the map represents vs the file's creation time
+    date_top = []
+    if DATE_Q.search(question):
+        qy = set(re.findall(r"\b(?:19|20)\d{2}\b", question))
+        sent = next((s for s in _sentences(notes_texts) if re.search(r"creation", s, re.I) and re.search(r"year|date|period", s, re.I)), "")
+        for lab, g in rasters:
+            m = _meta(g)
+            ts, te = m.get("time_start", ""), m.get("time_end", "")
+            ct = m.get("creation_time") or m.get("TIFF DateTime (file creation)", "")
+            if not (ts and ct):
+                continue
+            ed, _v = _edition(lab, g, notes_texts)
+            prod = _product(_year(lab, g), notes_texts)
+            date_top.append((ct[:4] in qy, f"DATES {lab}: the map's reference period (tags time_start/time_end) is {ts[:10]} to {te[:10]}, so the "
+                             f"map represents the year {ts[:4]} ({prod or ed}" + (f", algorithm {_v}" if prod and _v else "") + ")"
+                             + f"; creation_time {ct[:10]} is when the file was produced, not the year the map represents"
+                             + (f"; notes: '{sent}'" if sent else ""), lab))
+        date_top = [(t, lab) for _k, t, lab in sorted(date_top, key=lambda z: not z[0])]
+    facts = top + lab_top + date_top + facts
     _ = labs
     return facts
+
+
+def notes_facts(question, named_texts):
+    """[v25] [(text, file name)]: the supplied notes' own words for a product/term the question names (an identifier such as
+    'InputQuality') and, when the question asks about confidence/probability, the notes' sentences on probabilities."""
+    # CamelCase product/field names ('InputQuality'), not place names such as 'eThekwini'
+    idents = {w for w in re.findall(r"\b[A-Z][a-z]+[A-Z]\w*\b|\b[A-Za-z]+_\w+\b", question) if len(w) >= 5}
+    prob = bool(re.search(r"confiden|probabilit|certaint", question, re.I))
+    out = []
+    for name, t in named_texts:
+        got = []
+        if idents:
+            for para in re.split(r"\n\s*\n", t):
+                lines = [ln for ln in para.strip().splitlines() if not re.match(r"^\s*(?:\d+\.|#+)\s*\S.{0,60}$", ln) or len(ln) > 70]
+                flat = re.sub(r"\s+", " ", " ".join(lines)).strip()
+                if flat and any(re.search(r"\b" + re.escape(w) + r"\b", flat) for w in idents):
+                    got.append(flat[:700])
+        if prob:
+            got += [x for x in _sentences([t]) if re.search(r"probabilit", x, re.I) and not any(x in g_ for g_ in got)]
+        if got:
+            out.append((f"SOURCE NOTES {name}: " + " ".join(f"'{x}'" for x in dict.fromkeys(got)), name))
+    return out
 
 
 # ----------------------------------------------------------------------------------------

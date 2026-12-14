@@ -417,6 +417,31 @@ def facts(path, label, question, context, workbooks=()):
     st = f.types.get("IFCBUILDINGSTOREY", [])
     out.append((f"STOREYS ({len(st)} IfcBuildingStorey entities, {sum(1 for s in st if any(k in name for k in agg.get(s, [])))} with IfcSpace children "
                 f"through IfcRelAggregates): " + "; ".join(lines), label))
+    # [v22] which storeys aggregate spaces, what each storey contains, and the placement chain behind world Z (narrow triggers)
+    if re.search(r"IfcSpace children|storey entities|\bstoreys\b[^.?]*aggregat|aggregat[^.?]*\bstoreys\b", question, re.I):
+        w = [f"{f.args(s)[2]} ({sum(1 for k in agg.get(s, []) if k in name)})" for s in st if any(k in name for k in agg.get(s, []))]
+        wo = [f.args(s)[2] for s in st if not any(k in name for k in agg.get(s, []))]
+        out.append((f"STOREYS WITH IfcSpace CHILDREN (IfcRelAggregates): {len(w)} of {len(st)}: {', '.join(w)} "
+                    f"(total {sum(1 for k in name if k in storey_of)} spaces); storeys WITHOUT IfcSpace children: {', '.join(wo) or 'none'}", label))
+    if re.search(r"\broofs?\b|\bempty\b", question, re.I):
+        parts = []
+        named = lambda s: 0 if re.search(r"(?<!\w)" + re.escape(str(f.args(s)[2])) + r"(?!\w)", question, re.I) else 1
+        for s in sorted(st, key=named):  # storeys the question names come first (the writer reads the line head)
+            tc = Counter(f.type(e) for e in cont.get(s, []))
+            parts.append(f"{f.args(s)[2]}: {len(cont.get(s, []))} elements (" + ", ".join(f"{t} {n}" for t, n in tc.most_common(8)) + ")")
+        out.append(("ELEMENTS CONTAINED PER STOREY (IfcRelContainedInSpatialStructure; a storey with no IfcSpace can still contain elements): "
+                    + "; ".join(parts), label))
+    if re.search(r"\belevation", question, re.I) and re.search(r"\bZ\b|world|unit error|placement", question, re.I):
+        chain = []
+        for T in ("IFCSITE", "IFCBUILDING", "IFCBUILDINGSTOREY"):
+            for k in f.types.get(T, []):
+                a = f.args(k)
+                z = f.placement(a[5])[2, 3] * f.scale
+                ref = f", RefElevation {a[11]} raw = {a[11] * f.scale:g} m" if T == "IFCSITE" and len(a) > 11 and isinstance(a[11], (int, float)) else ""
+                elev = f", Elevation {a[9]} raw" if T == "IFCBUILDINGSTOREY" and len(a) > 9 else ""
+                chain.append(f"{T[3:].title()} '{a[2]}'{elev}{ref}: local placement origin at world Z = {z:.4f} m")
+        out.append(("PLACEMENT CHAIN (IfcLocalPlacement, world Z in metres; a storey's Elevation is relative to the building/site frame, "
+                    "so world Z adds the site placement offset): " + "; ".join(chain), label))
     # space properties
     sprops = {k: props.get(k, {}) for k in spaces}
     keys = Counter(p for d in sprops.values() for p in d)
@@ -504,7 +529,9 @@ def facts(path, label, question, context, workbooks=()):
     # requirement-workbook names vs model names
     if workbooks and re.search(r"\bmatch|\bjoin|\bname|requirement|workbook|mismatch", question, re.I):
         wl = workbook_matches(workbooks, list(keys))
-        wl.sort(key=lambda x: 0 if "exact string match NO" in x else 1)
+        qn_nums = set(re.findall(r"(?<![\w.,])\d+(?:[.,]\d+)?(?![\w.,])", question))
+        wl.sort(key=lambda x: (0 if any(re.search(r"\|\s*" + re.escape(n) + r"\s*\|", x) for n in qn_nums) else 1,
+                               0 if "exact string match NO" in x else 1))  # [v22] a row holding a figure the question quotes first
         if wl:
             out.insert(1, ("REQUIREMENT WORKBOOK vs MODEL PROPERTY NAMES: " + " || ".join(wl[:14]), label))
     # quantities attached to spaces

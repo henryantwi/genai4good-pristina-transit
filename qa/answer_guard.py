@@ -99,3 +99,25 @@ def foreign_units(ans: str, support: str) -> tuple[str, list[str]]:
         return ""
     new = UNIT_RE.sub(sub, ans)
     return re.sub(r"\s{2,}", " ", new), log
+
+
+_AN = r"\d[\d,]*(?:\.\d+)?"
+_ARITH = re.compile(rf"(?<![\w.,])(?<![-+*/\u2212\u2013\u00d7] )(?<![-+*/\u2212\u2013\u00d7])({_AN})\s*([-+\u2212\u2013])\s*({_AN})\s*=\s*({_AN})(?![\w.%])")
+
+
+def fix_arith(ans: str) -> tuple[str, list[str]]:
+    """A written 'a - b = c' / 'a + b = c' whose result is wrong (the 2B writer's subtraction slips) gets the
+    correct result, also where that wrong result is repeated elsewhere in the answer. Only + and -: products
+    and ratios are often rounded or rescaled to percent on purpose."""
+    notes = []
+    for m in list(_ARITH.finditer(ans)):
+        a, o, b, z = m.groups()
+        x, y, zz = (float(s.replace(",", "")) for s in (a, b, z))
+        v = x + y if o == "+" else x - y
+        dec = len(z.split(".")[1]) if "." in z else 0
+        if abs(round(v, dec) - zz) < 10 ** -dec / 2 or v < 0:
+            continue
+        new = f"{v:,.{dec}f}" if "," in z or "," in a else f"{v:.{dec}f}"
+        ans = re.sub(rf"(?<![\w.,]){re.escape(z)}(?![\w.,]|,\d)", new, ans)
+        notes.append(f"{m.group(0)} -> {new}")
+    return ans, notes

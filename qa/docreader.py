@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import re
 import unicodedata
 
 import imagetext
 from imagetext import IMAGE_EXT
+import vote
 from pipeline import (MODEL, NUM_CTX, SEED, api, ask, answer_text, format_evidence, is_meta, retrieve, tokens)
 from readers import ROOT, chunks_for
 
@@ -178,8 +180,41 @@ def table_rows(question: str, source_ids: list[str], manifest: dict, limit: int 
     return out
 
 
+PAPER_TOOLS = ("doctools",)  # generic question-agnostic document tools (qa/doctools.py); no per-question code
+TOOLS_ON = os.getenv("QA_PAPERTOOLS", "on") != "off"
+
+
+def tool_facts(question: str, context: str, source_ids: list[str], manifest: dict, trace: dict | None = None) -> list[dict]:
+    """Exact facts (parsed and computed from the document itself) for questions about one of the known papers/reports,
+    as excerpts {sid, loc, text} placed before the retrieved pages. Empty when no tool recognises the question."""
+    if not TOOLS_ON:
+        return []
+    import importlib
+    out = []
+    for name in PAPER_TOOLS:
+        try:
+            mod = importlib.import_module(name)
+            got = [f for f in (mod.facts(question, context, list(source_ids), manifest) or [])
+                   if isinstance(f, dict) and f.get("sid") in manifest and f.get("text")]
+        except ImportError:
+            continue
+        except Exception as e:  # a tool must never break the answer
+            if trace is not None:
+                trace[f"{name}_error"] = f"{type(e).__name__}: {e}"
+            continue
+        if got:
+            out += [{"sid": f["sid"], "loc": f.get("loc", ""), "text": f["text"]} for f in got]
+            if trace is not None:
+                trace["paper_tool"] = name
+                trace["tool_facts"] = [f["text"][:600] for f in got]
+            break
+    return out
+
+
 def answer(question: str, context: str, source_ids: list[str], manifest: dict) -> dict:
     calls = gen = 0
+    ttrace = {}
+    tfacts = tool_facts(question, context, source_ids, manifest, ttrace)
     # image sources (scanned map sheets): their transcribed tiles join the retrievable text
     image_chunks = []
     for sid in source_ids:
@@ -238,7 +273,10 @@ def answer(question: str, context: str, source_ids: list[str], manifest: dict) -
             excerpts.append(c)
             used += len(c["text"])
         excerpts += guides
-    data, c2, g2 = ask(question, context, excerpts, manifest)
+    if tfacts:  # verified tool facts first, then the excerpts that fit
+        excerpts = tfacts + excerpts
+    vtrace = dict(ttrace)
+    data, c2, g2 = vote.ask_vote(ask, question, context, excerpts, manifest, calls, gen, SEED, vtrace)
     ans = re.sub(r"^#+\s*", "", answer_text(data.get("answer", "")), flags=re.M) or "Not determinable from the supplied sources."
     return {"answer": ans, "evidence": format_evidence(data, excerpts, manifest, question), "calls": calls + c2,
-            "gen_tokens": gen + g2, "route": "doc", "trace": {"quotes": [f"{n['loc']}: {n['text']}" for n in notes]}}
+            "gen_tokens": gen + g2, "route": "doc", "trace": {"quotes": [f"{n['loc']}: {n['text']}" for n in notes], **vtrace}}
