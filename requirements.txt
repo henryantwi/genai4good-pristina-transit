@@ -14,3 +14,4 @@ pyogrio
 laspy
 lazrs
 requests
+pillow
